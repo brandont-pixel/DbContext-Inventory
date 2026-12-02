@@ -16,20 +16,10 @@ namespace DbContext.BtsCopyDatabase
                 string[] names = chunk.Select((_, i) => $"@p{i}").ToArray();
                 string inClause = string.Join(", ", names);
 
+                //latest test per barcode = one index lookup each (ix_record_barcode_upload_date_test);
+                //a ROW_NUMBER() window over every record row took ~33s per 250 barcodes and hit the 30s command timeout
                 string sql = $@"
-                    WITH latest AS ( 
-                        SELECT 
-                            r.Cell_Barcode AS CellBarcode, 
-                            r.Test_ID      AS TestId, 
-                            ROW_NUMBER() OVER ( 
-                                PARTITION BY r.Cell_Barcode 
-                                ORDER BY r.`Date` DESC, r.Test_ID DESC 
-                            ) AS rn 
-                        FROM bts_copy.record r 
-                        WHERE r.DataUploadTag = '1' 
-                          AND r.Cell_Barcode IN ({inClause}) 
-                    ) 
-                    SELECT 
+                    SELECT
                         r.Cell_Barcode AS CellBarcode, 
                         r.seq_id       AS SeqId, 
                         r.Step_Name    AS StepName, 
@@ -38,12 +28,18 @@ namespace DbContext.BtsCopyDatabase
                         r.Aux_Vmin     AS AuxVmin, 
                         r.AuxDiffVolt  AS AuxDiffVolt, 
                         r.Test_ID      AS TestId 
-                    FROM bts_copy.record r 
-                    JOIN latest l 
-                      ON l.CellBarcode = r.Cell_Barcode 
-                     AND l.TestId      = r.Test_ID 
-                     AND l.rn          = 1 
-                    WHERE r.Step_Name = 'cc_dchg' 
+                    FROM (
+                        SELECT
+                            b.Cell_Barcode,
+                            (SELECT r2.Test_ID FROM bts_copy.record r2
+                             WHERE r2.Cell_Barcode = b.Cell_Barcode AND r2.DataUploadTag = '1'
+                             ORDER BY r2.`Date` DESC, r2.Test_ID DESC LIMIT 1) AS TestId
+                        FROM (SELECT DISTINCT Cell_Barcode FROM bts_copy.record WHERE Cell_Barcode IN ({inClause})) b
+                    ) l
+                    JOIN bts_copy.record r
+                      ON r.Cell_Barcode = l.Cell_Barcode
+                     AND r.Test_ID      = l.TestId
+                    WHERE r.Step_Name = 'cc_dchg'
                     ORDER BY r.Cell_Barcode, r.seq_id;";
                 var sqlParams = chunk.Select((barcode, i) => new MySqlParameter($"@p{i}", barcode)).ToArray();
                 var rows = btsDb.Set<RecordSliceRow>()
@@ -104,7 +100,7 @@ namespace DbContext.BtsCopyDatabase
                     if (e.DBCSig == null) throw new Exception($"Unable to find the dbc info for {moduleNumber}");
                     DBCSig? dbcSig = JsonSerializer.Deserialize<DBCSig?>(e.DBCSig);
                     if (dbcSig == null || dbcSig.LowCellVoltage == null || dbcSig.HighCellVoltage == null ||
-                        dbcSig.LowCellVoltage == 0 || dbcSig.LowCellVoltage == 0)
+                        dbcSig.LowCellVoltage == 0 || dbcSig.HighCellVoltage == 0)
                         return null;
                     voltageData.LowCellVoltage.Add((double)dbcSig.LowCellVoltage);
                     voltageData.HighCellVoltage.Add((double)dbcSig.HighCellVoltage);
@@ -156,7 +152,7 @@ namespace DbContext.BtsCopyDatabase
                     cellVs[e.SeqId] = (double)diffVolt;
                 }
 
-                if (voltageData.LowCellVoltage.Count < mintestLength || voltageData.LowCellVoltage.Count < mintestLength)
+                if (voltageData.LowCellVoltage.Count < mintestLength || voltageData.HighCellVoltage.Count < mintestLength)
                     return null;
                 voltageData.TdeltaV = cellVs.MinBy(kvp => kvp.Key).Value;
                 voltageData.BdeltaV = cellVs.MaxBy(kvp => kvp.Key).Value;
